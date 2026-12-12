@@ -1,4 +1,4 @@
-// server.rs — TCP listener, JSON Lines framing, command dispatch.
+﻿// server.rs — TCP listener, JSON Lines framing, command dispatch.
 // One thread per client; all clients share ONE DaemonState behind a Mutex.
 
 use std::io::{BufRead, BufReader, Write};
@@ -175,6 +175,7 @@ fn handle_line(line: &str, state: &mut DaemonState) -> Response {
         "gpio_write" => gpio_write(state, args),
         "gpio_pulse" => gpio_pulse(state, args),
         "gpio_set_input" => gpio_set_input(state, args),
+        "run_tests" => crate::validation::run_tests_command(args).map_err(|m| CmdError::new("BAD_REQUEST", m)),
         other => Err(CmdError::new("UNKNOWN_CMD", format!("unknown command '{other}'"))),
     };
 

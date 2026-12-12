@@ -6,6 +6,7 @@ mod protocol;
 mod server;
 mod signals;
 mod transport;
+mod validation;
 
 const LISTEN_ADDR: &str = "127.0.0.1:7878";
 

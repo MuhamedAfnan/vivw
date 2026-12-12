@@ -1,8 +1,9 @@
 // main.rs — entry point of the VIVW daemon (software simulation only)
 
+mod imu;
 mod protocol;
 mod server;
-mod imu;        // <-- NEW LINE
+mod transport;
 
 const LISTEN_ADDR: &str = "127.0.0.1:7878";
 

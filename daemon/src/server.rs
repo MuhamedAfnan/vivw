@@ -4,19 +4,48 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Instant;
 
-use serde_json::json;
+use serde_json::{json, Value};
 
+use crate::imu::{reg, Profile, RegError};
 use crate::protocol::{Request, Response};
+use crate::transport::{SimTransport, Transport, TransportError};
 
 /// What the daemon remembers between requests.
 pub struct DaemonState {
     started: Instant,
     requests_handled: u64,
+    device: Option<Box<dyn Transport>>, // None = no device connected
 }
 
 impl DaemonState {
     pub fn new() -> Self {
-        DaemonState { started: Instant::now(), requests_handled: 0 }
+        DaemonState { started: Instant::now(), requests_handled: 0, device: None }
+    }
+}
+
+/// A command failure: protocol error code + human-readable message.
+struct CmdError {
+    code: &'static str,
+    message: String,
+}
+
+impl CmdError {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        CmdError { code, message: message.into() }
+    }
+}
+
+/// Lets `?` turn device errors into protocol errors automatically.
+impl From<TransportError> for CmdError {
+    fn from(e: TransportError) -> Self {
+        match e {
+            TransportError::Register(RegError::ReadOnly(a)) => {
+                CmdError::new("READ_ONLY", format!("register 0x{a:02X} is read-only"))
+            }
+            TransportError::Register(RegError::InvalidAddress(a)) => {
+                CmdError::new("OUT_OF_RANGE", format!("register 0x{a:02X} does not exist"))
+            }
+        }
     }
 }
 
@@ -45,8 +74,8 @@ fn handle_client(stream: TcpStream, state: &mut DaemonState) -> std::io::Result<
     let peer = stream.peer_addr()?;
     println!("[vivw-daemon] client connected: {peer}");
 
-    let mut writer = stream.try_clone()?; // second handle, for writing
-    let reader = BufReader::new(stream);  // stream is moved into the reader
+    let mut writer = stream.try_clone()?;
+    let reader = BufReader::new(stream);
 
     for line in reader.lines() {
         let line = line?;
@@ -56,7 +85,7 @@ fn handle_client(stream: TcpStream, state: &mut DaemonState) -> std::io::Result<
         let response = handle_line(&line, state);
 
         let mut text = serde_json::to_string(&response)?;
-        text.push('\n'); // JSON Lines: newline ends the message
+        text.push('\n');
         writer.write_all(text.as_bytes())?;
     }
 
@@ -75,41 +104,102 @@ fn handle_line(line: &str, state: &mut DaemonState) -> Response {
 
     state.requests_handled += 1;
 
-    match request.cmd.as_str() {
-        "ping" => Response::success(request.id, json!({ "reply": "pong" })),
-
-        "get_status" => Response::success(
-            request.id,
-            json!({
-                "daemon": "vivw-daemon",
-                "version": env!("CARGO_PKG_VERSION"),
-                "uptime_s": state.started.elapsed().as_secs_f64(),
-                "requests_handled": state.requests_handled,
-                "device_connected": false,
-                "backend": "none (simulator arrives in Phase 3)"
-            }),
-        ),
-
-        "slow_status" => {
-            // Simulates slow hardware (e.g. a long self-test). Phase 2 demo only.
-            let delay_ms = request
-                .args
-                .get("delay_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(3000);
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            Response::success(request.id, json!({ "slept_ms": delay_ms }))
+    let result = match request.cmd.as_str() {
+        "ping" => Ok(json!({ "reply": "pong" })),
+        "get_status" => Ok(status(state)),
+        "slow_status" => slow_status(&request.args),
+        "connect" => connect(state, &request.args),
+        "disconnect" => {
+            state.device = None;
+            Ok(json!({ "connected": false }))
         }
+        "read_reg" => read_reg(state, &request.args),
+        "write_reg" => write_reg(state, &request.args),
+        "read_sample" => read_sample(state),
+        other => Err(CmdError::new("UNKNOWN_CMD", format!("unknown command '{other}'"))),
+    };
 
-        other => Response::failure(
-            request.id,
-            "UNKNOWN_CMD",
-            &format!("unknown command '{other}'"),
-        ),
+    match result {
+        Ok(data) => Response::success(request.id, data),
+        Err(e) => Response::failure(request.id, e.code, &e.message),
     }
 }
 
-// ---------- Unit tests: run with `cargo test` ----------
+// ---------- Command implementations ----------
+
+fn status(state: &DaemonState) -> Value {
+    let backend = match &state.device {
+        Some(dev) => dev.describe(),
+        None => "none".to_string(),
+    };
+    json!({
+        "daemon": "vivw-daemon",
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_s": state.started.elapsed().as_secs_f64(),
+        "requests_handled": state.requests_handled,
+        "device_connected": state.device.is_some(),
+        "backend": backend
+    })
+}
+
+fn slow_status(args: &Value) -> Result<Value, CmdError> {
+    // Simulates slow hardware (e.g. a long self-test). Phase 2 demo.
+    let delay_ms = args.get("delay_ms").and_then(|v| v.as_u64()).unwrap_or(3000);
+    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+    Ok(json!({ "slept_ms": delay_ms }))
+}
+
+fn connect(state: &mut DaemonState, args: &Value) -> Result<Value, CmdError> {
+    let name = args.get("profile").and_then(|v| v.as_str()).unwrap_or("SIM-IMU-A");
+    let profile = Profile::from_name(name)
+        .ok_or_else(|| CmdError::new("BAD_REQUEST", format!("unknown profile '{name}'")))?;
+
+    let mut dev = SimTransport::new(profile);
+    let who_am_i = dev.read_reg(reg::WHO_AM_I)?; // identify the device first
+    let backend = dev.describe();
+    state.device = Some(Box::new(dev));
+
+    Ok(json!({ "connected": true, "profile": name, "who_am_i": who_am_i, "backend": backend }))
+}
+
+fn read_reg(state: &mut DaemonState, args: &Value) -> Result<Value, CmdError> {
+    let addr = arg_u8(args, "addr")?;
+    let value = device(state)?.read_reg(addr)?;
+    Ok(json!({ "addr": addr, "value": value }))
+}
+
+fn write_reg(state: &mut DaemonState, args: &Value) -> Result<Value, CmdError> {
+    let addr = arg_u8(args, "addr")?;
+    let value = arg_u8(args, "value")?;
+    device(state)?.write_reg(addr, value)?;
+    Ok(json!({ "addr": addr, "value": value }))
+}
+
+fn read_sample(state: &mut DaemonState) -> Result<Value, CmdError> {
+    let s = device(state)?.read_sample()?;
+    Ok(json!({ "accel_g": s.accel_g, "gyro_dps": s.gyro_dps }))
+}
+
+// ---------- Helpers ----------
+
+/// Borrow the connected device, or fail with NOT_CONNECTED.
+fn device(state: &mut DaemonState) -> Result<&mut Box<dyn Transport>, CmdError> {
+    state
+        .device
+        .as_mut()
+        .ok_or_else(|| CmdError::new("NOT_CONNECTED", "no device connected"))
+}
+
+/// Read an integer argument that must fit in one byte (0..=255).
+fn arg_u8(args: &Value, key: &str) -> Result<u8, CmdError> {
+    args.get(key)
+        .and_then(|v| v.as_u64())
+        .filter(|v| *v <= 255)
+        .map(|v| v as u8)
+        .ok_or_else(|| CmdError::new("BAD_REQUEST", format!("'{key}' must be an integer 0..255")))
+}
+
+// ---------- Unit tests ----------
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,7 +216,6 @@ mod tests {
     #[test]
     fn unknown_command_is_rejected() {
         let mut state = DaemonState::new();
-        // no "args" field on purpose: #[serde(default)] must handle it
         let resp = handle_line(r#"{"id":3,"cmd":"self_destruct"}"#, &mut state);
         assert!(!resp.ok);
         assert_eq!(resp.error.unwrap().code, "UNKNOWN_CMD");
@@ -138,6 +227,48 @@ mod tests {
         let resp = handle_line("this is not json", &mut state);
         assert!(!resp.ok);
         assert_eq!(resp.error.unwrap().code, "BAD_REQUEST");
-        assert_eq!(state.requests_handled, 0); // bad input is not counted
+        assert_eq!(state.requests_handled, 0);
+    }
+
+    #[test]
+    fn connect_reports_who_am_i() {
+        let mut state = DaemonState::new();
+        let resp = handle_line(
+            r#"{"id":1,"cmd":"connect","args":{"profile":"SIM-IMU-B"}}"#,
+            &mut state,
+        );
+        assert!(resp.ok);
+        assert_eq!(resp.data.unwrap()["who_am_i"], 0xB2);
+    }
+
+    #[test]
+    fn register_access_without_device_is_rejected() {
+        let mut state = DaemonState::new();
+        let resp = handle_line(r#"{"id":2,"cmd":"read_reg","args":{"addr":0}}"#, &mut state);
+        assert_eq!(resp.error.unwrap().code, "NOT_CONNECTED");
+    }
+
+    #[test]
+    fn writing_read_only_register_is_reported() {
+        let mut state = DaemonState::new();
+        handle_line(r#"{"id":1,"cmd":"connect","args":{}}"#, &mut state);
+        let resp = handle_line(
+            r#"{"id":2,"cmd":"write_reg","args":{"addr":0,"value":1}}"#,
+            &mut state,
+        );
+        assert_eq!(resp.error.unwrap().code, "READ_ONLY");
+    }
+
+    #[test]
+    fn sample_after_enabling_sensor_shows_gravity() {
+        let mut state = DaemonState::new();
+        handle_line(r#"{"id":1,"cmd":"connect","args":{}}"#, &mut state);
+        // 64 = 0x40: ODR code 4 (104 Hz), full-scale code 0. JSON has no hex literals.
+        handle_line(r#"{"id":2,"cmd":"write_reg","args":{"addr":1,"value":64}}"#, &mut state);
+        handle_line(r#"{"id":3,"cmd":"write_reg","args":{"addr":2,"value":64}}"#, &mut state);
+        let resp = handle_line(r#"{"id":4,"cmd":"read_sample","args":{}}"#, &mut state);
+        let data = resp.data.unwrap();
+        let z = data["accel_g"][2].as_f64().unwrap();
+        assert!((z - 1.0).abs() < 0.1, "Z should be ~1 g, got {z}");
     }
 }

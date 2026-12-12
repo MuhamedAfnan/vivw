@@ -1,5 +1,6 @@
 // main.rs — entry point of the VIVW daemon (software simulation only)
 
+mod bus;
 mod imu;
 mod protocol;
 mod server;

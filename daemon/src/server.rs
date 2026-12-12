@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
+use crate::bus::{self, BusError, BusKind, Fault};
 use crate::imu::{reg, Profile, RegError};
 use crate::protocol::{Request, Response};
 use crate::transport::{SimTransport, Transport, TransportError};
@@ -45,6 +46,10 @@ impl From<TransportError> for CmdError {
             TransportError::Register(RegError::InvalidAddress(a)) => {
                 CmdError::new("OUT_OF_RANGE", format!("register 0x{a:02X} does not exist"))
             }
+            TransportError::Bus(BusError::Nack) => CmdError::new(
+                "BUS_ERROR",
+                format!("I2C NACK: no device acknowledged address 0x{:02X}", bus::I2C_ADDR),
+            ),
         }
     }
 }
@@ -116,6 +121,8 @@ fn handle_line(line: &str, state: &mut DaemonState) -> Response {
         "read_reg" => read_reg(state, &request.args),
         "write_reg" => write_reg(state, &request.args),
         "read_sample" => read_sample(state),
+        "inject_fault" => inject_fault(state, &request.args),
+        "get_bus_log" => get_bus_log(state),
         other => Err(CmdError::new("UNKNOWN_CMD", format!("unknown command '{other}'"))),
     };
 
@@ -143,7 +150,6 @@ fn status(state: &DaemonState) -> Value {
 }
 
 fn slow_status(args: &Value) -> Result<Value, CmdError> {
-    // Simulates slow hardware (e.g. a long self-test). Phase 2 demo.
     let delay_ms = args.get("delay_ms").and_then(|v| v.as_u64()).unwrap_or(3000);
     std::thread::sleep(std::time::Duration::from_millis(delay_ms));
     Ok(json!({ "slept_ms": delay_ms }))
@@ -154,12 +160,25 @@ fn connect(state: &mut DaemonState, args: &Value) -> Result<Value, CmdError> {
     let profile = Profile::from_name(name)
         .ok_or_else(|| CmdError::new("BAD_REQUEST", format!("unknown profile '{name}'")))?;
 
-    let mut dev = SimTransport::new(profile);
+    let bus_name = args.get("bus").and_then(|v| v.as_str()).unwrap_or("spi");
+    let bus = BusKind::from_name(bus_name).ok_or_else(|| {
+        CmdError::new("BAD_REQUEST", format!("unknown bus '{bus_name}' (use spi or i2c)"))
+    })?;
+
+    let mut dev = SimTransport::new(profile, bus);
     let who_am_i = dev.read_reg(reg::WHO_AM_I)?; // identify the device first
+    let id_ok = who_am_i == profile.who_am_i();
     let backend = dev.describe();
     state.device = Some(Box::new(dev));
 
-    Ok(json!({ "connected": true, "profile": name, "who_am_i": who_am_i, "backend": backend }))
+    Ok(json!({
+        "connected": true,
+        "profile": name,
+        "bus": bus_name,
+        "who_am_i": who_am_i,
+        "id_ok": id_ok,
+        "backend": backend
+    }))
 }
 
 fn read_reg(state: &mut DaemonState, args: &Value) -> Result<Value, CmdError> {
@@ -178,6 +197,23 @@ fn write_reg(state: &mut DaemonState, args: &Value) -> Result<Value, CmdError> {
 fn read_sample(state: &mut DaemonState) -> Result<Value, CmdError> {
     let s = device(state)?.read_sample()?;
     Ok(json!({ "accel_g": s.accel_g, "gyro_dps": s.gyro_dps }))
+}
+
+fn inject_fault(state: &mut DaemonState, args: &Value) -> Result<Value, CmdError> {
+    let name = args.get("fault").and_then(|v| v.as_str()).unwrap_or("none");
+    let fault = Fault::from_name(name)
+        .ok_or_else(|| CmdError::new("BAD_REQUEST", format!("unknown fault '{name}'")))?;
+    device(state)?.inject_fault(fault);
+    Ok(json!({ "fault": fault.name() }))
+}
+
+fn get_bus_log(state: &mut DaemonState) -> Result<Value, CmdError> {
+    let entries: Vec<Value> = device(state)?
+        .drain_log()
+        .into_iter()
+        .map(|t| json!({ "seq": t.seq, "text": t.text, "ok": t.ok }))
+        .collect();
+    Ok(json!({ "entries": entries }))
 }
 
 // ---------- Helpers ----------
@@ -203,6 +239,17 @@ fn arg_u8(args: &Value, key: &str) -> Result<u8, CmdError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn log_text(state: &mut DaemonState) -> String {
+        let resp = handle_line(r#"{"id":99,"cmd":"get_bus_log","args":{}}"#, state);
+        resp.data.unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["text"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 
     #[test]
     fn ping_returns_pong() {
@@ -270,5 +317,52 @@ mod tests {
         let data = resp.data.unwrap();
         let z = data["accel_g"][2].as_f64().unwrap();
         assert!((z - 1.0).abs() < 0.1, "Z should be ~1 g, got {z}");
+    }
+
+    #[test]
+    fn spi_read_sets_the_read_bit() {
+        let mut state = DaemonState::new();
+        handle_line(r#"{"id":1,"cmd":"connect","args":{"bus":"spi"}}"#, &mut state);
+        let log = log_text(&mut state);
+        // WHO_AM_I is register 0x00; with the read bit set, MOSI sends 0x80
+        assert!(log.contains("MOSI: 80 00"), "log was: {log}");
+    }
+
+    #[test]
+    fn i2c_read_shows_start_ack_stop() {
+        let mut state = DaemonState::new();
+        handle_line(r#"{"id":1,"cmd":"connect","args":{"bus":"i2c"}}"#, &mut state);
+        let log = log_text(&mut state);
+        // 0x2A << 1 = 0x54 (write), 0x55 (read)
+        assert!(log.contains("START | 54(W) ACK"), "log was: {log}");
+        assert!(log.contains("55(R) ACK | A1 NACK | STOP"), "log was: {log}");
+    }
+
+    #[test]
+    fn i2c_missing_device_gives_bus_error() {
+        let mut state = DaemonState::new();
+        handle_line(r#"{"id":1,"cmd":"connect","args":{"bus":"i2c"}}"#, &mut state);
+        handle_line(r#"{"id":2,"cmd":"inject_fault","args":{"fault":"disconnected"}}"#, &mut state);
+        let resp = handle_line(r#"{"id":3,"cmd":"read_reg","args":{"addr":0}}"#, &mut state);
+        assert_eq!(resp.error.unwrap().code, "BUS_ERROR");
+    }
+
+    #[test]
+    fn spi_missing_device_is_silent_but_reads_ff() {
+        let mut state = DaemonState::new();
+        handle_line(r#"{"id":1,"cmd":"connect","args":{"bus":"spi"}}"#, &mut state);
+        handle_line(r#"{"id":2,"cmd":"inject_fault","args":{"fault":"disconnected"}}"#, &mut state);
+        let resp = handle_line(r#"{"id":3,"cmd":"read_reg","args":{"addr":0}}"#, &mut state);
+        assert!(resp.ok, "SPI cannot detect a missing sensor by itself");
+        assert_eq!(resp.data.unwrap()["value"], 0xFF);
+    }
+
+    #[test]
+    fn bit_flip_corrupts_who_am_i() {
+        let mut state = DaemonState::new();
+        handle_line(r#"{"id":1,"cmd":"connect","args":{"bus":"spi"}}"#, &mut state);
+        handle_line(r#"{"id":2,"cmd":"inject_fault","args":{"fault":"bit_flip"}}"#, &mut state);
+        let resp = handle_line(r#"{"id":3,"cmd":"read_reg","args":{"addr":0}}"#, &mut state);
+        assert_eq!(resp.data.unwrap()["value"], 0xA1 ^ 0x04); // 0xA5
     }
 }

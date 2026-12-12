@@ -97,3 +97,36 @@ fn handle_line(line: &str, state: &mut DaemonState) -> Response {
         ),
     }
 }
+
+// ---------- Unit tests: run with `cargo test` ----------
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ping_returns_pong() {
+        let mut state = DaemonState::new();
+        let resp = handle_line(r#"{"id":7,"cmd":"ping","args":{}}"#, &mut state);
+        assert!(resp.ok);
+        assert_eq!(resp.id, 7);
+        assert_eq!(resp.data.unwrap()["reply"], "pong");
+    }
+
+    #[test]
+    fn unknown_command_is_rejected() {
+        let mut state = DaemonState::new();
+        // no "args" field on purpose: #[serde(default)] must handle it
+        let resp = handle_line(r#"{"id":3,"cmd":"self_destruct"}"#, &mut state);
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "UNKNOWN_CMD");
+    }
+
+    #[test]
+    fn bad_json_does_not_crash() {
+        let mut state = DaemonState::new();
+        let resp = handle_line("this is not json", &mut state);
+        assert!(!resp.ok);
+        assert_eq!(resp.error.unwrap().code, "BAD_REQUEST");
+        assert_eq!(state.requests_handled, 0); // bad input is not counted
+    }
+}

@@ -90,6 +90,17 @@ fn handle_line(line: &str, state: &mut DaemonState) -> Response {
             }),
         ),
 
+        "slow_status" => {
+            // Simulates slow hardware (e.g. a long self-test). Phase 2 demo only.
+            let delay_ms = request
+                .args
+                .get("delay_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(3000);
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            Response::success(request.id, json!({ "slept_ms": delay_ms }))
+        }
+
         other => Response::failure(
             request.id,
             "UNKNOWN_CMD",

@@ -14,7 +14,8 @@ pub enum TransportError {
 }
 
 /// What the daemon needs from any device backend.
-pub trait Transport {
+/// `Send` = safe to move to another thread (checked by the compiler).
+pub trait Transport: Send {
     fn read_reg(&mut self, addr: u8) -> Result<u8, TransportError>;
     fn write_reg(&mut self, addr: u8, value: u8) -> Result<(), TransportError>;
     fn read_sample(&mut self) -> Result<Sample, TransportError>;

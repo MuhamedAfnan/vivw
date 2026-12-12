@@ -1,7 +1,10 @@
-// server.rs — TCP listener, JSON Lines framing, command dispatch
+// server.rs — TCP listener, JSON Lines framing, command dispatch.
+// One thread per client; all clients share ONE DaemonState behind a Mutex.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Instant;
 
 use serde_json::{json, Value};
@@ -54,19 +57,24 @@ impl From<TransportError> for CmdError {
     }
 }
 
-/// Listen forever. One client at a time (enough for one GUI).
+/// Listen forever. Each client gets its own thread.
 pub fn run(addr: &str) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
-    println!("[vivw-daemon] listening on {addr}");
+    println!("[vivw-daemon] listening on {addr} (multi-client)");
 
-    let mut state = DaemonState::new();
+    // Arc = shared ownership between threads; Mutex = one thread at a time.
+    let state = Arc::new(Mutex::new(DaemonState::new()));
 
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                if let Err(e) = handle_client(stream, &mut state) {
-                    eprintln!("[vivw-daemon] client error: {e}");
-                }
+                let state = Arc::clone(&state); // one more owner, for the new thread
+                thread::spawn(move || {
+                    // `move`: this thread now owns `stream` and its `state` handle
+                    if let Err(e) = handle_client(stream, &state) {
+                        eprintln!("[vivw-daemon] client error: {e}");
+                    }
+                });
             }
             Err(e) => eprintln!("[vivw-daemon] accept failed: {e}"),
         }
@@ -75,7 +83,7 @@ pub fn run(addr: &str) -> std::io::Result<()> {
 }
 
 /// Read requests line by line until the client disconnects.
-fn handle_client(stream: TcpStream, state: &mut DaemonState) -> std::io::Result<()> {
+fn handle_client(stream: TcpStream, state: &Mutex<DaemonState>) -> std::io::Result<()> {
     let peer = stream.peer_addr()?;
     println!("[vivw-daemon] client connected: {peer}");
 
@@ -87,7 +95,13 @@ fn handle_client(stream: TcpStream, state: &mut DaemonState) -> std::io::Result<
         if line.trim().is_empty() {
             continue;
         }
-        let response = handle_line(&line, state);
+
+        // Lock the shared state ONLY while handling this one request.
+        // The lock is released automatically at the end of this block.
+        let response = {
+            let mut guard = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            handle_line(&line, &mut guard)
+        };
 
         let mut text = serde_json::to_string(&response)?;
         text.push('\n');
@@ -150,6 +164,7 @@ fn status(state: &DaemonState) -> Value {
 }
 
 fn slow_status(args: &Value) -> Result<Value, CmdError> {
+    // Note: holds the shared lock while sleeping (other clients wait). Demo only.
     let delay_ms = args.get("delay_ms").and_then(|v| v.as_u64()).unwrap_or(3000);
     std::thread::sleep(std::time::Duration::from_millis(delay_ms));
     Ok(json!({ "slept_ms": delay_ms }))
@@ -310,7 +325,6 @@ mod tests {
     fn sample_after_enabling_sensor_shows_gravity() {
         let mut state = DaemonState::new();
         handle_line(r#"{"id":1,"cmd":"connect","args":{}}"#, &mut state);
-        // 64 = 0x40: ODR code 4 (104 Hz), full-scale code 0. JSON has no hex literals.
         handle_line(r#"{"id":2,"cmd":"write_reg","args":{"addr":1,"value":64}}"#, &mut state);
         handle_line(r#"{"id":3,"cmd":"write_reg","args":{"addr":2,"value":64}}"#, &mut state);
         let resp = handle_line(r#"{"id":4,"cmd":"read_sample","args":{}}"#, &mut state);
@@ -324,7 +338,6 @@ mod tests {
         let mut state = DaemonState::new();
         handle_line(r#"{"id":1,"cmd":"connect","args":{"bus":"spi"}}"#, &mut state);
         let log = log_text(&mut state);
-        // WHO_AM_I is register 0x00; with the read bit set, MOSI sends 0x80
         assert!(log.contains("MOSI: 80 00"), "log was: {log}");
     }
 
@@ -333,7 +346,6 @@ mod tests {
         let mut state = DaemonState::new();
         handle_line(r#"{"id":1,"cmd":"connect","args":{"bus":"i2c"}}"#, &mut state);
         let log = log_text(&mut state);
-        // 0x2A << 1 = 0x54 (write), 0x55 (read)
         assert!(log.contains("START | 54(W) ACK"), "log was: {log}");
         assert!(log.contains("55(R) ACK | A1 NACK | STOP"), "log was: {log}");
     }
@@ -363,6 +375,6 @@ mod tests {
         handle_line(r#"{"id":1,"cmd":"connect","args":{"bus":"spi"}}"#, &mut state);
         handle_line(r#"{"id":2,"cmd":"inject_fault","args":{"fault":"bit_flip"}}"#, &mut state);
         let resp = handle_line(r#"{"id":3,"cmd":"read_reg","args":{"addr":0}}"#, &mut state);
-        assert_eq!(resp.data.unwrap()["value"], 0xA1 ^ 0x04); // 0xA5
+        assert_eq!(resp.data.unwrap()["value"], 0xA1 ^ 0x04);
     }
 }

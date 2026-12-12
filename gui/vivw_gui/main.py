@@ -1,4 +1,4 @@
-# VIVW GUI - Phase 5: IMU tab + Analog / Digital I/O tab
+﻿# VIVW GUI - Phase 5: IMU tab + Analog / Digital I/O tab
 import html
 import sys
 from collections import deque
@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFormLayout, QGroupBox,
                                QPushButton, QTabWidget, QVBoxLayout, QWidget)
 
 from vivw_gui.io_panel import IO_COMMANDS, IoPanel
+from vivw_gui.validation_panel import ValidationPanel
 from vivw_gui.worker import DaemonWorker
 
 # Simulated register map - must match daemon/src/imu.rs (invented, not a real ST device)
@@ -127,6 +128,8 @@ class MainWindow(QMainWindow):
         tabs = QTabWidget()
         tabs.addTab(imu_tab, "IMU")
         tabs.addTab(self.io_panel, "Analog / Digital I/O")
+        self.validation_panel = ValidationPanel(self.send)
+        tabs.addTab(self.validation_panel, "Validation")
         self.setCentralWidget(tabs)
 
         # ---------- Background worker thread ----------
@@ -236,6 +239,9 @@ class MainWindow(QMainWindow):
     # ---------- Replies from the worker ----------
     @Slot(str, object)
     def on_reply(self, cmd, data):
+        if cmd == "run_tests":
+            self.validation_panel.handle_reply(cmd, data)
+            return
         if cmd in IO_COMMANDS:            # analog/digital I/O -> the I/O tab
             self.io_panel.handle_reply(cmd, data)
             return
@@ -268,6 +274,9 @@ class MainWindow(QMainWindow):
 
     @Slot(str, str)
     def on_failure(self, cmd, message):
+        if cmd == "run_tests":
+            self.validation_panel.handle_failure(cmd, message)
+            return
         if cmd in IO_COMMANDS:
             self.io_panel.handle_failure(cmd, message)
             return

@@ -4,6 +4,7 @@ mod bus;
 mod imu;
 mod protocol;
 mod server;
+mod signals;
 mod transport;
 
 const LISTEN_ADDR: &str = "127.0.0.1:7878";

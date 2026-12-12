@@ -12,18 +12,29 @@ use serde_json::{json, Value};
 use crate::bus::{self, BusError, BusKind, Fault};
 use crate::imu::{reg, Profile, RegError};
 use crate::protocol::{Request, Response};
+use crate::signals::{
+    SignalBoard, SignalError, ADC_BITS, DAC_BITS, FIRST_OUTPUT, N_AIN, N_AOUT, N_GPIO,
+};
 use crate::transport::{SimTransport, Transport, TransportError};
 
 /// What the daemon remembers between requests.
 pub struct DaemonState {
     started: Instant,
     requests_handled: u64,
-    device: Option<Box<dyn Transport>>, // None = no device connected
+    device: Option<Box<dyn Transport>>, // None = no IMU connected
+    // Virtual daughterboard I/O. In a real system these requests would go
+    // through the transport to STM32 peripherals; kept separate here for clarity.
+    board: SignalBoard,
 }
 
 impl DaemonState {
     pub fn new() -> Self {
-        DaemonState { started: Instant::now(), requests_handled: 0, device: None }
+        DaemonState {
+            started: Instant::now(),
+            requests_handled: 0,
+            device: None,
+            board: SignalBoard::new(),
+        }
     }
 }
 
@@ -57,20 +68,37 @@ impl From<TransportError> for CmdError {
     }
 }
 
+/// Same idea for signal (ADC/DAC/GPIO) errors.
+impl From<SignalError> for CmdError {
+    fn from(e: SignalError) -> Self {
+        match e {
+            SignalError::BadChannel(c) => {
+                CmdError::new("OUT_OF_RANGE", format!("channel {c} does not exist"))
+            }
+            SignalError::NotAnOutput(c) => {
+                CmdError::new("BAD_REQUEST", format!("GPIO{c} is an input and cannot be forced"))
+            }
+            SignalError::NotAnInput(c) => CmdError::new(
+                "BAD_REQUEST",
+                format!("GPIO{c} is not an externally driven input"),
+            ),
+            SignalError::OutOfRange(m) => CmdError::new("OUT_OF_RANGE", m),
+        }
+    }
+}
+
 /// Listen forever. Each client gets its own thread.
 pub fn run(addr: &str) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     println!("[vivw-daemon] listening on {addr} (multi-client)");
 
-    // Arc = shared ownership between threads; Mutex = one thread at a time.
     let state = Arc::new(Mutex::new(DaemonState::new()));
 
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                let state = Arc::clone(&state); // one more owner, for the new thread
+                let state = Arc::clone(&state);
                 thread::spawn(move || {
-                    // `move`: this thread now owns `stream` and its `state` handle
                     if let Err(e) = handle_client(stream, &state) {
                         eprintln!("[vivw-daemon] client error: {e}");
                     }
@@ -95,9 +123,6 @@ fn handle_client(stream: TcpStream, state: &Mutex<DaemonState>) -> std::io::Resu
         if line.trim().is_empty() {
             continue;
         }
-
-        // Lock the shared state ONLY while handling this one request.
-        // The lock is released automatically at the end of this block.
         let response = {
             let mut guard = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             handle_line(&line, &mut guard)
@@ -122,21 +147,34 @@ fn handle_line(line: &str, state: &mut DaemonState) -> Response {
     };
 
     state.requests_handled += 1;
+    let args = &request.args;
 
     let result = match request.cmd.as_str() {
+        // --- daemon ---
         "ping" => Ok(json!({ "reply": "pong" })),
         "get_status" => Ok(status(state)),
-        "slow_status" => slow_status(&request.args),
-        "connect" => connect(state, &request.args),
+        "slow_status" => slow_status(args),
+        // --- IMU through the transport ---
+        "connect" => connect(state, args),
         "disconnect" => {
             state.device = None;
             Ok(json!({ "connected": false }))
         }
-        "read_reg" => read_reg(state, &request.args),
-        "write_reg" => write_reg(state, &request.args),
+        "read_reg" => read_reg(state, args),
+        "write_reg" => write_reg(state, args),
         "read_sample" => read_sample(state),
-        "inject_fault" => inject_fault(state, &request.args),
+        "inject_fault" => inject_fault(state, args),
         "get_bus_log" => get_bus_log(state),
+        // --- analog / digital I/O of the virtual daughterboard ---
+        "signal_info" => Ok(signal_info(state)),
+        "adc_read_all" => adc_read_all(state),
+        "set_ain_source" => set_ain_source(state, args),
+        "dac_set" => dac_set(state, args),
+        "dac_sine" => dac_sine(state, args),
+        "gpio_read" => Ok(gpio_read(state)),
+        "gpio_write" => gpio_write(state, args),
+        "gpio_pulse" => gpio_pulse(state, args),
+        "gpio_set_input" => gpio_set_input(state, args),
         other => Err(CmdError::new("UNKNOWN_CMD", format!("unknown command '{other}'"))),
     };
 
@@ -146,7 +184,7 @@ fn handle_line(line: &str, state: &mut DaemonState) -> Response {
     }
 }
 
-// ---------- Command implementations ----------
+// ---------- Daemon commands ----------
 
 fn status(state: &DaemonState) -> Value {
     let backend = match &state.device {
@@ -170,6 +208,8 @@ fn slow_status(args: &Value) -> Result<Value, CmdError> {
     Ok(json!({ "slept_ms": delay_ms }))
 }
 
+// ---------- IMU commands ----------
+
 fn connect(state: &mut DaemonState, args: &Value) -> Result<Value, CmdError> {
     let name = args.get("profile").and_then(|v| v.as_str()).unwrap_or("SIM-IMU-A");
     let profile = Profile::from_name(name)
@@ -181,7 +221,7 @@ fn connect(state: &mut DaemonState, args: &Value) -> Result<Value, CmdError> {
     })?;
 
     let mut dev = SimTransport::new(profile, bus);
-    let who_am_i = dev.read_reg(reg::WHO_AM_I)?; // identify the device first
+    let who_am_i = dev.read_reg(reg::WHO_AM_I)?;
     let id_ok = who_am_i == profile.who_am_i();
     let backend = dev.describe();
     state.device = Some(Box::new(dev));
@@ -231,6 +271,94 @@ fn get_bus_log(state: &mut DaemonState) -> Result<Value, CmdError> {
     Ok(json!({ "entries": entries }))
 }
 
+// ---------- Analog / digital I/O commands ----------
+
+fn now_s(state: &DaemonState) -> f64 {
+    state.started.elapsed().as_secs_f64()
+}
+
+fn signal_info(state: &DaemonState) -> Value {
+    json!({
+        "simulated": true,
+        "note": "illustrative voltage range and channel map, not a real board",
+        "vref_v": state.board.vref_v,
+        "adc_bits": ADC_BITS,
+        "dac_bits": DAC_BITS,
+        "analog_inputs": N_AIN,
+        "analog_outputs": N_AOUT,
+        "gpio_count": N_GPIO,
+        "first_output_gpio": FIRST_OUTPUT,
+        "loopbacks": ["AOUT0 -> AIN3", "GPIO4 -> GPIO3"]
+    })
+}
+
+fn adc_read_all(state: &mut DaemonState) -> Result<Value, CmdError> {
+    let t = now_s(state);
+    let mut codes = Vec::new();
+    let mut volts = Vec::new();
+    for ch in 0..N_AIN {
+        let (code, v) = state.board.adc_read(ch, t)?;
+        codes.push(code);
+        volts.push(v);
+    }
+    let aout: Vec<f64> = (0..N_AOUT).map(|ch| state.board.aout_voltage(ch, t)).collect();
+    Ok(json!({ "t_s": t, "ain_codes": codes, "ain_v": volts, "aout_v": aout }))
+}
+
+fn set_ain_source(state: &mut DaemonState, args: &Value) -> Result<Value, CmdError> {
+    let ch = arg_usize(args, "channel")?;
+    let v = arg_f64(args, "voltage_v")?;
+    state.board.set_ain_source(ch, v)?;
+    Ok(json!({ "channel": ch, "voltage_v": v }))
+}
+
+fn dac_set(state: &mut DaemonState, args: &Value) -> Result<Value, CmdError> {
+    let ch = arg_usize(args, "channel")?;
+    let v = arg_f64(args, "voltage_v")?;
+    let (code, actual) = state.board.dac_set(ch, v)?;
+    Ok(json!({ "channel": ch, "requested_v": v, "code": code, "voltage_v": actual }))
+}
+
+fn dac_sine(state: &mut DaemonState, args: &Value) -> Result<Value, CmdError> {
+    let ch = arg_usize(args, "channel")?;
+    let offset = arg_f64(args, "offset_v")?;
+    let amplitude = arg_f64(args, "amplitude_v")?;
+    let freq = arg_f64(args, "freq_hz")?;
+    state.board.dac_sine(ch, offset, amplitude, freq)?;
+    Ok(json!({ "channel": ch, "offset_v": offset, "amplitude_v": amplitude, "freq_hz": freq }))
+}
+
+fn gpio_read(state: &DaemonState) -> Value {
+    let t = now_s(state);
+    let levels = state.board.gpio_levels(t);
+    let directions: Vec<&str> = (0..N_GPIO)
+        .map(|ch| if ch >= FIRST_OUTPUT { "out" } else { "in" })
+        .collect();
+    json!({ "t_s": t, "levels": levels, "directions": directions })
+}
+
+fn gpio_write(state: &mut DaemonState, args: &Value) -> Result<Value, CmdError> {
+    let ch = arg_usize(args, "channel")?;
+    let level = arg_bool(args, "level")?;
+    state.board.gpio_write(ch, level)?;
+    Ok(json!({ "channel": ch, "level": level }))
+}
+
+fn gpio_pulse(state: &mut DaemonState, args: &Value) -> Result<Value, CmdError> {
+    let ch = arg_usize(args, "channel")?;
+    let freq = arg_f64(args, "freq_hz")?;
+    let duty = arg_f64(args, "duty")?;
+    state.board.gpio_pulse(ch, freq, duty)?;
+    Ok(json!({ "channel": ch, "freq_hz": freq, "duty": duty }))
+}
+
+fn gpio_set_input(state: &mut DaemonState, args: &Value) -> Result<Value, CmdError> {
+    let ch = arg_usize(args, "channel")?;
+    let level = arg_bool(args, "level")?;
+    state.board.gpio_set_input(ch, level)?;
+    Ok(json!({ "channel": ch, "level": level }))
+}
+
 // ---------- Helpers ----------
 
 /// Borrow the connected device, or fail with NOT_CONNECTED.
@@ -241,13 +369,31 @@ fn device(state: &mut DaemonState) -> Result<&mut Box<dyn Transport>, CmdError> 
         .ok_or_else(|| CmdError::new("NOT_CONNECTED", "no device connected"))
 }
 
-/// Read an integer argument that must fit in one byte (0..=255).
 fn arg_u8(args: &Value, key: &str) -> Result<u8, CmdError> {
     args.get(key)
         .and_then(|v| v.as_u64())
         .filter(|v| *v <= 255)
         .map(|v| v as u8)
         .ok_or_else(|| CmdError::new("BAD_REQUEST", format!("'{key}' must be an integer 0..255")))
+}
+
+fn arg_usize(args: &Value, key: &str) -> Result<usize, CmdError> {
+    args.get(key)
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .ok_or_else(|| CmdError::new("BAD_REQUEST", format!("'{key}' must be a non-negative integer")))
+}
+
+fn arg_f64(args: &Value, key: &str) -> Result<f64, CmdError> {
+    args.get(key)
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| CmdError::new("BAD_REQUEST", format!("'{key}' must be a number")))
+}
+
+fn arg_bool(args: &Value, key: &str) -> Result<bool, CmdError> {
+    args.get(key)
+        .and_then(|v| v.as_bool().or_else(|| v.as_u64().map(|n| n != 0)))
+        .ok_or_else(|| CmdError::new("BAD_REQUEST", format!("'{key}' must be true/false or 0/1")))
 }
 
 // ---------- Unit tests ----------
@@ -376,5 +522,28 @@ mod tests {
         handle_line(r#"{"id":2,"cmd":"inject_fault","args":{"fault":"bit_flip"}}"#, &mut state);
         let resp = handle_line(r#"{"id":3,"cmd":"read_reg","args":{"addr":0}}"#, &mut state);
         assert_eq!(resp.data.unwrap()["value"], 0xA1 ^ 0x04);
+    }
+
+    #[test]
+    fn dac_forcing_is_seen_on_loopback_adc() {
+        let mut state = DaemonState::new();
+        let r = handle_line(
+            r#"{"id":1,"cmd":"dac_set","args":{"channel":0,"voltage_v":2.0}}"#,
+            &mut state,
+        );
+        assert!(r.ok);
+        let r = handle_line(r#"{"id":2,"cmd":"adc_read_all","args":{}}"#, &mut state);
+        let ain3 = r.data.unwrap()["ain_v"][3].as_f64().unwrap();
+        assert!((ain3 - 2.0).abs() < 0.02, "AIN3 = {ain3}");
+    }
+
+    #[test]
+    fn forcing_an_input_pin_is_rejected() {
+        let mut state = DaemonState::new();
+        let r = handle_line(
+            r#"{"id":1,"cmd":"gpio_write","args":{"channel":1,"level":true}}"#,
+            &mut state,
+        );
+        assert_eq!(r.error.unwrap().code, "BAD_REQUEST");
     }
 }

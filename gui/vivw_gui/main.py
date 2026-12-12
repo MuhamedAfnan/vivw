@@ -1,4 +1,4 @@
-# VIVW GUI - Phase 4: bus selection, fault injection, communication log
+# VIVW GUI - Phase 5: IMU tab + Analog / Digital I/O tab
 import html
 import sys
 from collections import deque
@@ -7,8 +7,9 @@ import pyqtgraph as pg
 from PySide6.QtCore import QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import (QApplication, QComboBox, QFormLayout, QGroupBox,
                                QHBoxLayout, QLabel, QMainWindow, QPlainTextEdit,
-                               QPushButton, QVBoxLayout, QWidget)
+                               QPushButton, QTabWidget, QVBoxLayout, QWidget)
 
+from vivw_gui.io_panel import IO_COMMANDS, IoPanel
 from vivw_gui.worker import DaemonWorker
 
 # Simulated register map - must match daemon/src/imu.rs (invented, not a real ST device)
@@ -118,9 +119,15 @@ class MainWindow(QMainWindow):
         root = QHBoxLayout()
         root.addLayout(left, 1)
         root.addLayout(right, 3)
-        central = QWidget()
-        central.setLayout(root)
-        self.setCentralWidget(central)
+        imu_tab = QWidget()
+        imu_tab.setLayout(root)
+
+        # ---------- Tabs ----------
+        self.io_panel = IoPanel(self.send)
+        tabs = QTabWidget()
+        tabs.addTab(imu_tab, "IMU")
+        tabs.addTab(self.io_panel, "Analog / Digital I/O")
+        self.setCentralWidget(tabs)
 
         # ---------- Background worker thread ----------
         self.worker_thread = QThread(self)
@@ -145,6 +152,7 @@ class MainWindow(QMainWindow):
         self.log_timer.timeout.connect(lambda: self.send("get_bus_log"))
 
         self._set_connected(False)
+        self.io_panel.start()
 
     # ---------- Helpers ----------
     def _combo(self, choices, default):
@@ -228,6 +236,9 @@ class MainWindow(QMainWindow):
     # ---------- Replies from the worker ----------
     @Slot(str, object)
     def on_reply(self, cmd, data):
+        if cmd in IO_COMMANDS:            # analog/digital I/O -> the I/O tab
+            self.io_panel.handle_reply(cmd, data)
+            return
         if cmd == "connect":
             self.profile = data["profile"]
             self._set_connected(True)
@@ -257,6 +268,9 @@ class MainWindow(QMainWindow):
 
     @Slot(str, str)
     def on_failure(self, cmd, message):
+        if cmd in IO_COMMANDS:
+            self.io_panel.handle_failure(cmd, message)
+            return
         if cmd == "get_bus_log":
             return                        # not connected any more: ignore quietly
         self.status_label.setText(f"Error in '{cmd}': {message}")
@@ -279,6 +293,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         self.poll_timer.stop()
         self.log_timer.stop()
+        self.io_panel.stop()
         self.worker_thread.quit()
         self.worker_thread.wait()
         super().closeEvent(event)
